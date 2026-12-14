@@ -1,0 +1,9 @@
+﻿.git
+.env
+.env.*
+node_modules
+vendor
+storage/*.key
+storage/logs/*
+tests
+*.sql
