@@ -151,13 +151,70 @@ class RetrievalService
             return $picked;
         }
 
-        // Prioritaskan kandidat yang cocok dengan prompt user (dalam kategori pilihan), lalu lengkapi
-        $merged = $promptMatches;
+        // Pastikan setiap kategori pilihan (terutama penginapan) tetap punya kandidat minimal
+        // agar tidak tergusur seluruhnya oleh hasil pencocokan kata kunci prompt
+        $merged         = [];
+        $minPerCategory = max(3, (int) floor($quota / max(1, count($categories))));
+
+        foreach ($categories as $cat) {
+            $addedForCat = 0;
+
+            foreach ($promptMatches as $id => $item) {
+                if (($item['category'] ?? '') === $cat && !isset($merged[$id])) {
+                    $merged[$id] = $item;
+                    $addedForCat++;
+                    if ($addedForCat >= $minPerCategory) {
+                        break;
+                    }
+                }
+            }
+
+            if ($cat === 'lodging' && $addedForCat < $minPerCategory) {
+                $cheapHotels = array_values(array_filter($places, fn ($p) => ($p['category'] ?? '') === 'lodging'));
+                usort($cheapHotels, fn ($a, $b) => [
+                    (($a['ticket_price'] ?? 0) + ($a['avg_meal_cost'] ?? INF)),
+                    -($a['rating'] ?? 0),
+                ] <=> [
+                    (($b['ticket_price'] ?? 0) + ($b['avg_meal_cost'] ?? INF)),
+                    -($b['rating'] ?? 0),
+                ]);
+
+                foreach ($cheapHotels as $item) {
+                    if ($addedForCat >= $minPerCategory) {
+                        break;
+                    }
+                    if (!isset($merged[$item['id']])) {
+                        $merged[$item['id']] = $item;
+                        $addedForCat++;
+                    }
+                }
+            }
+
+            if ($addedForCat < $minPerCategory) {
+                foreach ($picked as $id => $item) {
+                    if (($item['category'] ?? '') === $cat && !isset($merged[$id])) {
+                        $merged[$id] = $item;
+                        $addedForCat++;
+                        if ($addedForCat >= $minPerCategory) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        foreach ($promptMatches as $id => $item) {
+            if (!isset($merged[$id])) {
+                $merged[$id] = $item;
+            }
+        }
+
+        $targetTotal = max($quota, count($merged));
         foreach ($picked as $id => $item) {
             if (!isset($merged[$id])) {
                 $merged[$id] = $item;
             }
-            if (count($merged) >= max($quota, count($promptMatches))) {
+            if (count($merged) >= $targetTotal) {
                 break;
             }
         }
