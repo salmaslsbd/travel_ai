@@ -57,25 +57,59 @@ class FallbackPlanner
         if ($wantsHotel && $eveningSlot) {
             $nights = max(0, (int) $ctx['duration_days'] - 1);
             $hotels = array_values(array_filter($candidates, fn ($p) => $p['category'] === 'lodging'));
-            usort($hotels, fn ($a, $b) => [
-                $this->budget->forPlace($a, null)['total'],
-                -($a['rating'] ?? 0),
-            ] <=> [
-                $this->budget->forPlace($b, null)['total'],
-                -($b['rating'] ?? 0),
-            ]);
 
             if ($hotels !== [] && $nights > 0) {
-                // Sisakan minimal Rp 75.000/hari untuk aktivitas; pilih hotel paling hemat yang sesuai anggaran
                 $minActivityReserve = 75000.0 * (int) $ctx['duration_days'];
                 $maxHotelTotal      = max(0.0, $ctx['total_budget'] - $minActivityReserve);
-                $chosenHotel        = $hotels[0];
 
-                foreach ($hotels as $h) {
-                    $hCost = $this->budget->forPlace($h, null)['total'] * $nights;
-                    if ($hCost <= $maxHotelTotal && $hCost <= $ctx['total_budget'] * 0.55) {
-                        $chosenHotel = $h;
-                        break;
+                $scoredHotels = array_map(function ($h) use ($promptWords) {
+                    return [
+                        'place' => $h,
+                        'hits'  => $this->keywordHits($h, $promptWords),
+                        'cost'  => $this->budget->forPlace($h, null)['total'],
+                    ];
+                }, $hotels);
+
+                $hasMatchedHotel = count(array_filter($scoredHotels, fn ($x) => $x['hits'] > 0)) > 0;
+
+                if ($hasMatchedHotel) {
+                    usort($scoredHotels, fn ($a, $b) => [
+                        $b['hits'],
+                        $b['place']['rating'] ?? 0,
+                        $b['cost'],
+                    ] <=> [
+                        $a['hits'],
+                        $a['place']['rating'] ?? 0,
+                        $a['cost'],
+                    ]);
+
+                    $chosenHotel = null;
+                    foreach ($scoredHotels as $item) {
+                        if ($item['cost'] * $nights <= $maxHotelTotal) {
+                            $chosenHotel = $item['place'];
+                            break;
+                        }
+                    }
+                    if ($chosenHotel === null) {
+                        usort($scoredHotels, fn ($a, $b) => $a['cost'] <=> $b['cost']);
+                        $chosenHotel = $scoredHotels[0]['place'];
+                    }
+                } else {
+                    usort($scoredHotels, fn ($a, $b) => [
+                        $a['cost'],
+                        -($a['place']['rating'] ?? 0),
+                    ] <=> [
+                        $b['cost'],
+                        -($b['place']['rating'] ?? 0),
+                    ]);
+
+                    $chosenHotel = $scoredHotels[0]['place'];
+                    foreach ($scoredHotels as $item) {
+                        $hCost = $item['cost'] * $nights;
+                        if ($hCost <= $maxHotelTotal && $hCost <= $ctx['total_budget'] * 0.55) {
+                            $chosenHotel = $item['place'];
+                            break;
+                        }
                     }
                 }
 
@@ -310,13 +344,25 @@ class FallbackPlanner
             return [];
         }
 
-        $clean = preg_replace('/[^\p{L}\p{N}\s]+/u', ' ', mb_strtolower($prompt));
-        $words = preg_split('/\s+/', trim((string) $clean)) ?: [];
+        $lower   = mb_strtolower($prompt);
+        $phrases = [];
+        foreach (['bintang 5', 'bintang 4', 'bintang 3', 'sky lounge', 'kolam renang', 'hotel kapsul'] as $phrase) {
+            if (str_contains($lower, $phrase)) {
+                $phrases[] = $phrase;
+            }
+        }
 
-        return array_values(array_unique(array_filter(
+        $clean = preg_replace('/[^\p{L}\p{N}\s]+/u', ' ', $lower);
+        $words = preg_split('/\s+/', trim((string) $clean)) ?: [];
+        $shortAllowed = ['spa', 'sky'];
+
+        $tokens = array_filter(
             $words,
-            fn ($w) => mb_strlen($w) >= 4 && ! in_array($w, self::PROMPT_STOPWORDS, true)
-        )));
+            fn ($w) => (mb_strlen($w) >= 4 || in_array($w, $shortAllowed, true))
+                && ! in_array($w, self::PROMPT_STOPWORDS, true)
+        );
+
+        return array_values(array_unique(array_merge($phrases, $tokens)));
     }
 
     private function keywordHits(array $place, array $keywords): int
