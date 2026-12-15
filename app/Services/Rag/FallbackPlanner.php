@@ -58,20 +58,24 @@ class FallbackPlanner
             $nights = max(0, (int) $ctx['duration_days'] - 1);
             $hotels = array_values(array_filter($candidates, fn ($p) => $p['category'] === 'lodging'));
             usort($hotels, fn ($a, $b) => [
-                $a['avg_meal_cost'] ?? INF,
+                $this->budget->forPlace($a, null)['total'],
                 -($a['rating'] ?? 0),
             ] <=> [
-                $b['avg_meal_cost'] ?? INF,
+                $this->budget->forPlace($b, null)['total'],
                 -($b['rating'] ?? 0),
             ]);
 
             if ($hotels !== [] && $nights > 0) {
-                // Pilih hotel terbaik yang total malamnya maksimal ~60% anggaran agar sisa cukup untuk wisata/makan
-                $chosenHotel = $hotels[0];
+                // Sisakan minimal Rp 75.000/hari untuk aktivitas; pilih hotel paling hemat yang sesuai anggaran
+                $minActivityReserve = 75000.0 * (int) $ctx['duration_days'];
+                $maxHotelTotal      = max(0.0, $ctx['total_budget'] - $minActivityReserve);
+                $chosenHotel        = $hotels[0];
+
                 foreach ($hotels as $h) {
                     $hCost = $this->budget->forPlace($h, null)['total'] * $nights;
-                    if ($hCost <= $ctx['total_budget'] * 0.60) {
+                    if ($hCost <= $maxHotelTotal && $hCost <= $ctx['total_budget'] * 0.55) {
                         $chosenHotel = $h;
+                        break;
                     }
                 }
 
@@ -98,6 +102,14 @@ class FallbackPlanner
             $dayTotal    = 0.0;
             $hasNightHotel = isset($reservedHotels[$n]);
             $dayNonHotelCap = $hasNightHotel ? max(1, $perDay - 1) : $perDay;
+
+            // Sisakan cadangan dana minimal untuk hari-hari berikutnya agar tidak ada hari kosong
+            $remainingNonHotel = max(0.0, $ctx['total_budget'] - $spent);
+            $remainingDays     = max(1, (int) $ctx['duration_days'] - $n + 1);
+            $minFuturePerDay   = min(60000.0, ($remainingNonHotel / $remainingDays) * 0.75);
+            $dayNonHotelBudget = $remainingDays === 1
+                ? $remainingNonHotel
+                : max($remainingNonHotel / $remainingDays, $remainingNonHotel - ($remainingDays - 1) * $minFuturePerDay);
 
             foreach ($slots as $slotText) {
                 if ($hasNightHotel && $slotText === $eveningSlot) {
@@ -157,6 +169,9 @@ class FallbackPlanner
 
                         $cost = $this->budget->forPlace($p, $distance);
                         if ($spent + $cost['total'] > $ctx['total_budget']) {
+                            continue;
+                        }
+                        if ($dayTotal + $cost['total'] > $dayNonHotelBudget) {
                             continue;
                         }
 

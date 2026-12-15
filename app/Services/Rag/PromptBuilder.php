@@ -143,7 +143,7 @@ class PromptBuilder
                 $lines[] = '11. Karena durasi perjalanan hanya 1 hari (tanpa menginap), JANGAN masukkan tempat berkategori penginapan.';
             } else {
                 $lines[] = '11. ATURAN PENGINAPAN (HOTEL): perjalanan ' . $ctx['duration_days'] . ' hari hanya membutuhkan tepat ' . $nights . ' malam menginap. Masukkan MAKSIMAL 1 penginapan per hari HANYA pada malam Hari 1' . ($nights > 1 ? ' sampai Hari ' . $nights : '') . ' pada slot malam (mulai pukul 18:00 atau lebih malam sebagai aktivitas penutup hari itu). DILARANG keras memasukkan penginapan pada pagi/siang hari atau pada hari terakhir (Hari ' . $ctx['duration_days'] . ').';
-                $lines[] = '12. PRIORITAS ANGGARAN PENGINAPAN: amankan lebih dulu pilihan penginapan yang sesuai kapasitas anggaran total, lalu kurangi jumlah destinasi wisata/kuliner/belanja lainnya (cukup 2-3 aktivitas per hari bila anggaran terbatas) agar total biaya tetap berada di bawah anggaran tanpa menghilangkan hotel.';
+                $lines[] = '12. PRIORITAS ANGGARAN PENGINAPAN: pilih penginapan dengan tarif paling hemat dari daftar kandidat (usahakan total biaya menginap maksimal 50% dari anggaran total) agar sisa anggaran cukup dibagi merata ke SEMUA hari (Hari 1 sampai Hari ' . $ctx['duration_days'] . '). Jika anggaran ketat, kurangi jumlah atau pilih destinasi berbiaya rendah per hari (minimal 2 aktivitas per hari)—DILARANG membiarkan hari terakhir kosong.';
             }
         }
         
