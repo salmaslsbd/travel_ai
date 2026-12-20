@@ -3,6 +3,8 @@
 namespace App\Services;
 
 use App\Models\Place;
+use Illuminate\Http\Client\Pool;
+use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
@@ -20,7 +22,8 @@ class GooglePlacePhotoService
 
         $safeLimit = max(1, $limit);
         $width = max(200, min($maxWidth, 1600));
-        $cacheKey = "gplaces:photos:{$place->id}:{$googlePlaceId}:{$safeLimit}:{$width}";
+        // v2 supaya tidak memakai cache lama yang masih berisi URL proxy
+        $cacheKey = "gplaces:photos:v2:{$place->id}:{$googlePlaceId}:{$safeLimit}:{$width}";
 
         $cached = Cache::get($cacheKey);
         if (is_array($cached)) {
@@ -49,7 +52,8 @@ class GooglePlacePhotoService
                 return [];
             }
 
-            $results = [];
+            $candidates = [];
+            $toFetch = [];
 
             foreach (array_slice($rawPhotos, 0, $safeLimit) as $index => $photo) {
                 $name = $photo['name'] ?? null;
@@ -61,29 +65,95 @@ class GooglePlacePhotoService
                 $authorName = is_array($attribution) ? ($attribution['displayName'] ?? null) : null;
                 $authorUri = is_array($attribution) ? ($attribution['uri'] ?? null) : null;
 
-                $proxyUrl = url("/api/places/{$place->id}/photo") . '?' . http_build_query([
+                $uriCacheKey = 'gplaces:uri:' . sha1($name) . ":{$width}";
+                $cachedUri = Cache::get($uriCacheKey);
+                $validCachedUri = (
+                    is_string($cachedUri) &&
+                    str_starts_with($cachedUri, 'https://') &&
+                    ! str_contains($cachedUri, 'key=')
+                ) ? $cachedUri : null;
+
+                $candidates[$index] = [
                     'name' => $name,
+                    'author_name' => $authorName,
+                    'author_uri' => $authorUri,
+                    'uri_cache_key' => $uriCacheKey,
+                    'direct_uri' => $validCachedUri,
+                ];
+
+                if (! $validCachedUri) {
+                    $toFetch[$index] = $name;
+                }
+            }
+
+            // Ambil semua photoUri CDN Google secara paralel dalam satu gelombang
+            if (! empty($toFetch)) {
+                $poolResponses = Http::pool(function (Pool $pool) use ($toFetch, $apiKey, $width) {
+                    $requests = [];
+                    foreach ($toFetch as $index => $name) {
+                        $requests[$index] = $pool->as((string) $index)
+                            ->timeout(8)
+                            ->withHeaders(['X-Goog-Api-Key' => $apiKey])
+                            ->get("https://places.googleapis.com/v1/{$name}/media", [
+                                'maxWidthPx' => $width,
+                                'skipHttpRedirect' => 'true',
+                            ]);
+                    }
+                    return $requests;
+                });
+
+                foreach ($toFetch as $index => $name) {
+                    $mediaRes = $poolResponses[$index] ?? null;
+                    if ($mediaRes instanceof Response && $mediaRes->successful()) {
+                        $photoUri = $mediaRes->json('photoUri');
+                        if (
+                            is_string($photoUri) &&
+                            str_starts_with($photoUri, 'https://') &&
+                            ! str_contains($photoUri, 'key=')
+                        ) {
+                            $candidates[$index]['direct_uri'] = $photoUri;
+                            Cache::put($candidates[$index]['uri_cache_key'], $photoUri, now()->addMinutes(20));
+                        }
+                    }
+                }
+            }
+
+            $results = [];
+            $sortIndex = 0;
+            $hasFallback = false;
+
+            foreach ($candidates as $item) {
+                $proxyUrl = url("/api/places/{$place->id}/photo") . '?' . http_build_query([
+                    'name' => $item['name'],
                     'w' => $width,
                 ]);
 
+                if ($item['direct_uri']) {
+                    $finalUrl = $item['direct_uri'];
+                } else {
+                    $finalUrl = $proxyUrl;
+                    $hasFallback = true;
+                }
+
                 $results[] = [
-                    'id' => "gphoto-{$place->id}-{$index}",
-                    'photo_url' => $proxyUrl,
-                    'full_url' => $proxyUrl,
+                    'id' => "gphoto-{$place->id}-{$sortIndex}",
+                    'photo_url' => $finalUrl,
+                    'full_url' => $finalUrl,
                     'caption' => $place->name,
                     'source' => 'google_places',
-                    'attribution_name' => $authorName,
-                    'attribution_uri' => $authorUri,
-                    'is_cover' => $index === 0,
-                    'sort_order' => $index + 1,
+                    'attribution_name' => $item['author_name'],
+                    'attribution_uri' => $item['author_uri'],
+                    'is_cover' => $sortIndex === 0,
+                    'sort_order' => $sortIndex + 1,
                 ];
+                $sortIndex++;
             }
 
-            Cache::put(
-                $cacheKey,
-                $results,
-                empty($results) ? now()->addMinutes(10) : now()->addMinutes(30)
-            );
+            $ttl = empty($results)
+                ? now()->addMinutes(10)
+                : ($hasFallback ? now()->addMinutes(3) : now()->addMinutes(15));
+
+            Cache::put($cacheKey, $results, $ttl);
 
             return $results;
         } catch (\Throwable $e) {
@@ -104,7 +174,6 @@ class GooglePlacePhotoService
             return null;
         }
 
-        // Keamanan: hanya mengizinkan foto milik google_place_id tempat ini
         if (
             ! str_starts_with($photoName, "places/{$googlePlaceId}/photos/") ||
             ! preg_match('#^places/[A-Za-z0-9_-]+/photos/[A-Za-z0-9_=-]+$#', $photoName)
@@ -113,7 +182,6 @@ class GooglePlacePhotoService
         }
 
         $width = max(200, min($maxWidth, 1600));
-        // sha1 dipakai agar panjang cache key aman untuk kolom varchar(255) di TiDB
         $cacheKey = 'gplaces:uri:' . sha1($photoName) . ":{$width}";
 
         $cachedUri = Cache::get($cacheKey);
