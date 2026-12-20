@@ -22,8 +22,8 @@ class GooglePlacePhotoService
 
         $safeLimit = max(1, $limit);
         $width = max(200, min($maxWidth, 1600));
-        // v2 supaya tidak memakai cache lama yang masih berisi URL proxy
-        $cacheKey = "gplaces:photos:v2:{$place->id}:{$googlePlaceId}:{$safeLimit}:{$width}";
+        // v3: pisahkan cache rawPhotos + batch Cache::many/putMany
+        $cacheKey = "gplaces:photos:v3:{$place->id}:{$googlePlaceId}:{$safeLimit}:{$width}";
 
         $cached = Cache::get($cacheKey);
         if (is_array($cached)) {
@@ -31,29 +31,19 @@ class GooglePlacePhotoService
         }
 
         try {
-            $response = Http::timeout(10)
-                ->withHeaders([
-                    'X-Goog-Api-Key' => $apiKey,
-                    'X-Goog-FieldMask' => 'photos',
-                ])
-                ->get("https://places.googleapis.com/v1/places/{$googlePlaceId}");
-
-            if (! $response->successful()) {
-                Log::warning('Google Places photos gagal', [
-                    'place_id' => $place->id,
-                    'status' => $response->status(),
-                ]);
+            // 1. Metadata foto dibagi lintas limit (?limit=1 dan ?limit=5 tidak dobel panggil)
+            $rawPhotos = $this->getRawPhotos($googlePlaceId, $apiKey, $place->id);
+            if ($rawPhotos === null) {
                 return [];
             }
 
-            $rawPhotos = $response->json('photos', []);
-            if (! is_array($rawPhotos) || empty($rawPhotos)) {
+            if (empty($rawPhotos)) {
                 Cache::put($cacheKey, [], now()->addMinutes(10));
                 return [];
             }
 
             $candidates = [];
-            $toFetch = [];
+            $uriKeys = [];
 
             foreach (array_slice($rawPhotos, 0, $safeLimit) as $index => $photo) {
                 $name = $photo['name'] ?? null;
@@ -66,33 +56,47 @@ class GooglePlacePhotoService
                 $authorUri = is_array($attribution) ? ($attribution['uri'] ?? null) : null;
 
                 $uriCacheKey = 'gplaces:uri:' . sha1($name) . ":{$width}";
-                $cachedUri = Cache::get($uriCacheKey);
-                $validCachedUri = (
-                    is_string($cachedUri) &&
-                    str_starts_with($cachedUri, 'https://') &&
-                    ! str_contains($cachedUri, 'key=')
-                ) ? $cachedUri : null;
+                $uriKeys[] = $uriCacheKey;
 
                 $candidates[$index] = [
                     'name' => $name,
                     'author_name' => $authorName,
                     'author_uri' => $authorUri,
                     'uri_cache_key' => $uriCacheKey,
-                    'direct_uri' => $validCachedUri,
+                    'direct_uri' => null,
                 ];
+            }
 
-                if (! $validCachedUri) {
-                    $toFetch[$index] = $name;
+            if (empty($candidates)) {
+                Cache::put($cacheKey, [], now()->addMinutes(10));
+                return [];
+            }
+
+            // 2. Ambil semua URI cache dalam 1 batch
+            $cachedUris = Cache::many($uriKeys);
+            $toFetch = [];
+
+            foreach ($candidates as $index => $item) {
+                $cachedUri = $cachedUris[$item['uri_cache_key']] ?? null;
+                if (
+                    is_string($cachedUri) &&
+                    str_starts_with($cachedUri, 'https://') &&
+                    ! str_contains($cachedUri, 'key=')
+                ) {
+                    $candidates[$index]['direct_uri'] = $cachedUri;
+                } else {
+                    $toFetch[$index] = $item['name'];
                 }
             }
 
-            // Ambil semua photoUri CDN Google secara paralel dalam satu gelombang
+            // 3. Ambil photoUri secara paralel dengan fail-fast timeout
             if (! empty($toFetch)) {
                 $poolResponses = Http::pool(function (Pool $pool) use ($toFetch, $apiKey, $width) {
                     $requests = [];
                     foreach ($toFetch as $index => $name) {
                         $requests[$index] = $pool->as((string) $index)
-                            ->timeout(8)
+                            ->connectTimeout(2)
+                            ->timeout(4)
                             ->withHeaders(['X-Goog-Api-Key' => $apiKey])
                             ->get("https://places.googleapis.com/v1/{$name}/media", [
                                 'maxWidthPx' => $width,
@@ -102,6 +106,7 @@ class GooglePlacePhotoService
                     return $requests;
                 });
 
+                $uriWrites = [];
                 foreach ($toFetch as $index => $name) {
                     $mediaRes = $poolResponses[$index] ?? null;
                     if ($mediaRes instanceof Response && $mediaRes->successful()) {
@@ -112,9 +117,13 @@ class GooglePlacePhotoService
                             ! str_contains($photoUri, 'key=')
                         ) {
                             $candidates[$index]['direct_uri'] = $photoUri;
-                            Cache::put($candidates[$index]['uri_cache_key'], $photoUri, now()->addMinutes(20));
+                            $uriWrites[$candidates[$index]['uri_cache_key']] = $photoUri;
                         }
                     }
+                }
+
+                if (! empty($uriWrites)) {
+                    Cache::putMany($uriWrites, now()->addMinutes(30));
                 }
             }
 
@@ -149,9 +158,9 @@ class GooglePlacePhotoService
                 $sortIndex++;
             }
 
-            $ttl = empty($results)
-                ? now()->addMinutes(10)
-                : ($hasFallback ? now()->addMinutes(3) : now()->addMinutes(15));
+            $ttl = $hasFallback
+                ? now()->addMinutes(3)
+                : now()->addMinutes(30);
 
             Cache::put($cacheKey, $results, $ttl);
 
@@ -163,6 +172,40 @@ class GooglePlacePhotoService
             ]);
             return [];
         }
+    }
+
+    private function getRawPhotos(string $googlePlaceId, string $apiKey, int $placeId): ?array
+    {
+        $rawCacheKey = "gplaces:raw:{$googlePlaceId}";
+        $cachedRaw = Cache::get($rawCacheKey);
+        if (is_array($cachedRaw)) {
+            return $cachedRaw;
+        }
+
+        $response = Http::connectTimeout(2)
+            ->timeout(5)
+            ->withHeaders([
+                'X-Goog-Api-Key' => $apiKey,
+                'X-Goog-FieldMask' => 'photos',
+            ])
+            ->get("https://places.googleapis.com/v1/places/{$googlePlaceId}");
+
+        if (! $response->successful()) {
+            Log::warning('Google Places photos gagal', [
+                'place_id' => $placeId,
+                'status' => $response->status(),
+            ]);
+            return null;
+        }
+
+        $rawPhotos = $response->json('photos', []);
+        if (! is_array($rawPhotos)) {
+            $rawPhotos = [];
+        }
+
+        Cache::put($rawCacheKey, $rawPhotos, empty($rawPhotos) ? now()->addMinutes(10) : now()->addMinutes(60));
+
+        return $rawPhotos;
     }
 
     public function getPhotoUri(Place $place, string $photoName, int $maxWidth = 800): ?string
@@ -190,7 +233,8 @@ class GooglePlacePhotoService
         }
 
         try {
-            $meta = Http::timeout(10)
+            $meta = Http::connectTimeout(2)
+                ->timeout(4)
                 ->withHeaders([
                     'X-Goog-Api-Key' => $apiKey,
                 ])
@@ -204,7 +248,7 @@ class GooglePlacePhotoService
                 return null;
             }
 
-            Cache::put($cacheKey, $photoUri, now()->addMinutes(20));
+            Cache::put($cacheKey, $photoUri, now()->addMinutes(30));
             return $photoUri;
         } catch (\Throwable $e) {
             return null;
@@ -219,7 +263,7 @@ class GooglePlacePhotoService
         }
 
         try {
-            $imageResponse = Http::timeout(15)->get($photoUri);
+            $imageResponse = Http::connectTimeout(2)->timeout(10)->get($photoUri);
             if (! $imageResponse->successful()) {
                 return null;
             }
