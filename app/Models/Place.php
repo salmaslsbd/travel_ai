@@ -76,4 +76,12 @@ class Place extends Model
             ? implode(' + ', $parts)
             : 'Estimasi biaya aktivitas';
     }
+
+    public function photos()
+    {
+        return $this->hasMany(PlacePhoto::class)
+            ->orderByDesc('is_cover')
+            ->orderBy('sort_order')
+            ->orderBy('id');
+    }
 }
