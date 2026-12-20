@@ -24,7 +24,7 @@ Route::get('/places/{id}', function ($id, GooglePlacePhotoService $photoService)
 
     // Jika tabel place_photos kosong, otomatis ambil dari Google Places API
     if (empty($data['photos'])) {
-        $data['photos'] = $photoService->getPhotosForPlace($place, 5, 1000);
+        $data['photos'] = $photoService->getPhotosForPlace($place, 5, 800);
     }
 
     return response()->json(['data' => $data]);
@@ -51,26 +51,25 @@ Route::get('/places/{id}/photos', function ($id, Request $request, GooglePlacePh
     ]);
 });
 
-// GET /api/places/{id}/photo: proxy byte gambar dari Google tanpa membocorkan API key
+// GET /api/places/{id}/photo: redirect ke photoUri CDN Google tanpa membocorkan API key
 Route::get('/places/{id}/photo', function ($id, Request $request, GooglePlacePhotoService $photoService) {
     $place = Place::find($id);
     $rawName = $request->query('name');
     $photoName = is_string($rawName) ? $rawName : '';
-    $maxWidth = (int) $request->query('w', 1000);
+    $maxWidth = (int) $request->query('w', 800);
 
     if (! $place || $photoName === '') {
         return response()->json(['message' => 'Photo not found'], 404);
     }
 
-    $media = $photoService->fetchPhotoMedia($place, $photoName, $maxWidth);
+    $photoUri = $photoService->getPhotoUri($place, $photoName, $maxWidth);
 
-    if (! $media) {
+    if (! $photoUri) {
         return response()->json(['message' => 'Photo unavailable'], 404);
     }
 
-    return response($media['body'], 200)
-        ->header('Content-Type', $media['content_type'])
-        ->header('Cache-Control', 'no-store');
+    return redirect()->away($photoUri, 302)
+        ->header('Cache-Control', 'public, max-age=600');
 });
 
 Route::prefix('trips')->group(function () {

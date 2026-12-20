@@ -3,18 +3,28 @@
 namespace App\Services;
 
 use App\Models\Place;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 
 class GooglePlacePhotoService
 {
-    public function getPhotosForPlace(Place $place, int $limit = 5, int $maxWidth = 1000): array
+    public function getPhotosForPlace(Place $place, int $limit = 5, int $maxWidth = 800): array
     {
         $apiKey = config('services.google.places_key');
         $googlePlaceId = $place->google_place_id ?? null;
 
         if (empty($apiKey) || empty($googlePlaceId)) {
             return [];
+        }
+
+        $safeLimit = max(1, $limit);
+        $width = max(200, min($maxWidth, 1600));
+        $cacheKey = "gplaces:photos:{$place->id}:{$googlePlaceId}:{$safeLimit}:{$width}";
+
+        $cached = Cache::get($cacheKey);
+        if (is_array($cached)) {
+            return $cached;
         }
 
         try {
@@ -35,13 +45,13 @@ class GooglePlacePhotoService
 
             $rawPhotos = $response->json('photos', []);
             if (! is_array($rawPhotos) || empty($rawPhotos)) {
+                Cache::put($cacheKey, [], now()->addMinutes(10));
                 return [];
             }
 
-            $width = max(200, min($maxWidth, 1600));
             $results = [];
 
-            foreach (array_slice($rawPhotos, 0, max(1, $limit)) as $index => $photo) {
+            foreach (array_slice($rawPhotos, 0, $safeLimit) as $index => $photo) {
                 $name = $photo['name'] ?? null;
                 if (! is_string($name) || ! str_starts_with($name, "places/{$googlePlaceId}/photos/")) {
                     continue;
@@ -69,6 +79,12 @@ class GooglePlacePhotoService
                 ];
             }
 
+            Cache::put(
+                $cacheKey,
+                $results,
+                empty($results) ? now()->addMinutes(10) : now()->addMinutes(30)
+            );
+
             return $results;
         } catch (\Throwable $e) {
             Log::warning('Google Places photos error', [
@@ -79,7 +95,7 @@ class GooglePlacePhotoService
         }
     }
 
-    public function fetchPhotoMedia(Place $place, string $photoName, int $maxWidth = 1000): ?array
+    public function getPhotoUri(Place $place, string $photoName, int $maxWidth = 800): ?string
     {
         $apiKey = config('services.google.places_key');
         $googlePlaceId = $place->google_place_id ?? null;
@@ -97,9 +113,15 @@ class GooglePlacePhotoService
         }
 
         $width = max(200, min($maxWidth, 1600));
+        // sha1 dipakai agar panjang cache key aman untuk kolom varchar(255) di TiDB
+        $cacheKey = 'gplaces:uri:' . sha1($photoName) . ":{$width}";
+
+        $cachedUri = Cache::get($cacheKey);
+        if (is_string($cachedUri) && str_starts_with($cachedUri, 'https://')) {
+            return $cachedUri;
+        }
 
         try {
-            // Ambil photoUri dulu agar X-Goog-Api-Key tidak ikut terkirim saat redirect
             $meta = Http::timeout(10)
                 ->withHeaders([
                     'X-Goog-Api-Key' => $apiKey,
@@ -114,6 +136,21 @@ class GooglePlacePhotoService
                 return null;
             }
 
+            Cache::put($cacheKey, $photoUri, now()->addMinutes(20));
+            return $photoUri;
+        } catch (\Throwable $e) {
+            return null;
+        }
+    }
+
+    public function fetchPhotoMedia(Place $place, string $photoName, int $maxWidth = 800): ?array
+    {
+        $photoUri = $this->getPhotoUri($place, $photoName, $maxWidth);
+        if (! $photoUri) {
+            return null;
+        }
+
+        try {
             $imageResponse = Http::timeout(15)->get($photoUri);
             if (! $imageResponse->successful()) {
                 return null;
