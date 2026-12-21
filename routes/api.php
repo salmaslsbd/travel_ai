@@ -8,12 +8,20 @@ use App\Models\Place;
 use App\Services\GooglePlacePhotoService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Route;
+use Illuminate\Support\Facades\Cache;
 
 // GET /api/session: info masa aktif token pengunjung (tanpa membuka isi token)
 Route::get('/session', [SessionController::class, 'show']);
 
-// GET /api/places/{id}: ambil detail satu tempat + maks. 5 foto otomatis
+// GET /api/places/{id}: ambil detail satu tempat + maks. 5 foto otomatis (file cache lokal)
 Route::get('/places/{id}', function ($id, GooglePlacePhotoService $photoService) {
+    $cacheKey = "place_detail:{$id}";
+    $cached = Cache::store('file')->get($cacheKey);
+
+    if (is_array($cached)) {
+        return response()->json(['data' => $cached]);
+    }
+
     $place = Place::with(['placeActivities', 'sources', 'photos'])->find($id);
 
     if (! $place) {
@@ -26,6 +34,10 @@ Route::get('/places/{id}', function ($id, GooglePlacePhotoService $photoService)
     if (empty($data['photos'])) {
         $data['photos'] = $photoService->getPhotosForPlace($place, 5, 800);
     }
+
+    // Simpan ke disk lokal container selama 10 menit (1 menit jika foto kosong)
+    $ttl = ! empty($data['photos']) ? now()->addMinutes(10) : now()->addMinute();
+    Cache::store('file')->put($cacheKey, $data, $ttl);
 
     return response()->json(['data' => $data]);
 });
