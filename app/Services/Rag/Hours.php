@@ -4,15 +4,16 @@ namespace App\Services\Rag;
 
 /**
  * Pembaca jam operasional.
- * Format JSON di kolom places.opening_hours:
- *   {"default":[{"open":"16:00","close":"01:00"}]}
- * dengan kunci opsional per hari (sun, mon, tue, wed, thu, fri, sat) yang menimpa "default".
- * close yang lebih kecil dari open berarti lewat tengah malam. Daftar kosong berarti tutup.
- * Nilai null berarti jam buka tidak diketahui.
+ * Mendukung dua format JSON di kolom places.opening_hours:
+ *   1. {"default":[{"open":"16:00","close":"01:00"}]} (kunci sun..sat atau default)
+ *   2. {"monday":"09:00-14:00", ...} (kunci penuh monday..sunday atau sun..sat, nilai string / daftar string)
+ * close yang lebih kecil dari open berarti lewat tengah malam. Daftar kosong / "tutup" / "closed" berarti tutup.
+ * Nilai null atau format tidak dikenali berarti jam buka tidak diketahui.
  */
 class Hours
 {
     private const DAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+    private const DAYS_FULL = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
 
     // Jendela buka pada hari tertentu (0 = Minggu). null = tidak diketahui, [] = tutup.
     public static function windows(?array $hours, int $weekday): ?array
@@ -21,24 +22,62 @@ class Hours
             return null;
         }
 
-        $key = self::DAYS[$weekday % 7];
+        $normalized = array_change_key_case($hours, CASE_LOWER);
+        $index      = (($weekday % 7) + 7) % 7;
+        $shortKey   = self::DAYS[$index];
+        $fullKey    = self::DAYS_FULL[$index];
 
-        if (array_key_exists($key, $hours)) {
-            $list = $hours[$key];
-        } elseif (array_key_exists('default', $hours)) {
-            $list = $hours['default'];
+        if (array_key_exists($shortKey, $normalized)) {
+            $raw = $normalized[$shortKey];
+        } elseif (array_key_exists($fullKey, $normalized)) {
+            $raw = $normalized[$fullKey];
+        } elseif (array_key_exists('default', $normalized)) {
+            $raw = $normalized['default'];
         } else {
             return null;
         }
 
-        if (! is_array($list)) {
+        if ($raw === null) {
             return null;
         }
 
-        $windows = [];
-        foreach ($list as $window) {
-            $open  = self::toMinutes($window['open'] ?? null);
-            $close = self::toMinutes($window['close'] ?? null);
+        if (is_string($raw)) {
+            return self::parseString($raw);
+        }
+
+        if (! is_array($raw)) {
+            return null;
+        }
+
+        if ($raw === []) {
+            return [];
+        }
+
+        // Format satu objek: {"open": "09:00", "close": "14:00"}
+        if (array_key_exists('open', $raw) || array_key_exists('close', $raw)) {
+            $raw = [$raw];
+        }
+
+        $windows   = [];
+        $sawClosed = false;
+
+        foreach ($raw as $entry) {
+            if (is_string($entry)) {
+                $parsed = self::parseString($entry);
+                if ($parsed === []) {
+                    $sawClosed = true;
+                } elseif (is_array($parsed)) {
+                    array_push($windows, ...$parsed);
+                }
+                continue;
+            }
+
+            if (! is_array($entry)) {
+                continue;
+            }
+
+            $open  = self::toMinutes(is_string($entry['open'] ?? null) ? $entry['open'] : null);
+            $close = self::toMinutes(is_string($entry['close'] ?? null) ? $entry['close'] : null);
             if ($open === null || $close === null) {
                 continue;
             }
@@ -49,8 +88,8 @@ class Hours
         }
 
         // Daftar berisi data tapi semuanya tidak valid dianggap tidak diketahui
-        if ($list !== [] && $windows === []) {
-            return null;
+        if ($windows === []) {
+            return $sawClosed ? [] : null;
         }
 
         return $windows;
@@ -87,21 +126,67 @@ class Hours
         }
 
         return implode(', ', array_map(
-            fn ($w) => self::format($w[0]) . '-' . self::format($w[1] % 1440),
+            fn ($w) => ($w[0] === 0 && $w[1] === 1440)
+                ? '24 jam'
+                : self::format($w[0]) . '-' . self::format($w[1] % 1440),
             $windows
         ));
     }
 
+    // Parse string seperti "09:00-14:00", "09:00-14:00, 16:00-21:00", "24 jam", atau "tutup".
+    private static function parseString(string $value): ?array
+    {
+        $trimmed = trim($value);
+        if ($trimmed === '') {
+            return null;
+        }
+
+        $lower = strtolower($trimmed);
+        if (in_array($lower, ['tutup', 'closed', 'libur'], true)) {
+            return [];
+        }
+
+        if (preg_match('/^(?:buka\s+|open\s+)?24\s*(?:jam|hours?|\/7)$/i', $lower)) {
+            return [[0, 1440]];
+        }
+
+        $parts   = preg_split('/\s*[,;]\s*/', $trimmed) ?: [];
+        $windows = [];
+
+        foreach ($parts as $part) {
+            $part = trim($part);
+            if ($part === '') {
+                continue;
+            }
+
+            if (! preg_match('/^(\d{1,2}[:.]\d{2})(?:\s*wib)?\s*(?:[-–—]|to|s\/d)\s*(\d{1,2}[:.]\d{2})(?:\s*wib)?$/iu', $part, $m)) {
+                continue;
+            }
+
+            $open  = self::toMinutes($m[1]);
+            $close = self::toMinutes($m[2]);
+            if ($open === null || $close === null) {
+                continue;
+            }
+            if ($close <= $open) {
+                $close += 1440;
+            }
+            $windows[] = [$open, $close];
+        }
+
+        return $windows === [] ? null : $windows;
+    }
+
     private static function toMinutes(?string $value): ?int
     {
-        if ($value === null || ! preg_match('/^(\d{1,2}):(\d{2})$/', $value, $m)) {
+        if ($value === null || ! preg_match('/^(\d{1,2})[:.](\d{2})$/', trim($value), $m)) {
             return null;
         }
 
         $h = (int) $m[1];
         $i = (int) $m[2];
 
-        return ($h > 24 || $i > 59) ? null : $h * 60 + $i;
+        return ($h > 24 || $i > 59 || ($h === 24 && $i > 0)) ? null : $h * 60 + $i;
     }
 
     private static function format(int $minutes): string

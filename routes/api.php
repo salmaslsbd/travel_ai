@@ -7,8 +7,8 @@ use App\Http\Controllers\Api\TripController;
 use App\Models\Place;
 use App\Services\GooglePlacePhotoService;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Route;
 
 // GET /api/session: info masa aktif token pengunjung (tanpa membuka isi token)
 Route::get('/session', [SessionController::class, 'show']);
@@ -35,8 +35,8 @@ Route::get('/places/{id}', function ($id, GooglePlacePhotoService $photoService)
         $data['photos'] = $photoService->getPhotosForPlace($place, 5, 800);
     }
 
-    // Simpan ke disk lokal container selama 10 menit (1 menit jika foto kosong)
-    $ttl = ! empty($data['photos']) ? now()->addMinutes(10) : now()->addMinute();
+    // Simpan ke disk lokal container selama 2 jam (1 menit jika foto kosong)
+    $ttl = ! empty($data['photos']) ? now()->addHours(2) : now()->addMinute();
     Cache::store('file')->put($cacheKey, $data, $ttl);
 
     return response()->json(['data' => $data]);
@@ -89,8 +89,8 @@ Route::prefix('trips')->group(function () {
     Route::get('/', [TripController::class, 'index']);
     // POST /api/trips: buat trip + generate itinerary
     Route::post('/', [TripController::class, 'store']);
-    // GET /api/trips/{id}: ambil detail trip + itinerary
-    Route::get('/{trip}', [TripController::class, 'show']);
+    // GET /api/trips/{id}: ambil detail trip + itinerary (tanpa route model binding agar cek cache 0 query DB)
+    Route::get('/{tripId}', [TripController::class, 'show']);
     // PATCH /api/trips/{id}/activate: user acc itinerary, mulai perjalanan
     Route::patch('/{trip}/activate', [TripController::class, 'activate']);
     // POST /api/trips/{id}/recommend: kirim koordinat GPS, dapat rekomendasi adaptif

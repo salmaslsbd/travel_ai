@@ -11,6 +11,7 @@ use App\Services\Rag\NoCandidatesException;
 use App\Services\Rag\TripSummary;
 use Illuminate\Http\Request;
 use Illuminate\Support\Arr;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
 
 class TripController extends Controller
@@ -96,10 +97,27 @@ class TripController extends Controller
 
     /**
      * Detail trip beserta itinerary, alasan rekomendasi per aktivitas, dan ringkasan biaya dari backend.
-     * Trip milik token lain tidak ditemukan (404) lewat Trip::resolveRouteBinding.
+     * Trip milik token lain tidak ditemukan (404). Hasil disimpan di file cache lokal per token.
      */
-    public function show(Trip $trip)
+    public function show(Request $request, string $tripId)
     {
+        $token = (string) $request->attributes->get('visitor_token');
+
+        if ($token === '' || ! ctype_digit($tripId)) {
+            abort(404);
+        }
+
+        $cacheKey = "trip_detail:{$token}:{$tripId}";
+        $cached   = Cache::store('file')->get($cacheKey);
+
+        if (is_string($cached)) {
+            return response($cached, 200, ['Content-Type' => 'application/json']);
+        }
+
+        $trip = Trip::where('id', (int) $tripId)
+            ->where('session_token', $token)
+            ->firstOrFail();
+
         $trip->load('itineraryDays.activities.place.placeActivities');
 
         // Catatan per aktivitas dari recommendations (scope itinerary): alasan dan data biaya yang belum lengkap
@@ -121,19 +139,45 @@ class TripController extends Controller
             }
         }
 
-        return response()->json([
+        $response = response()->json([
             'data'    => $trip,
             'summary' => $this->summaryFor($trip),
         ]);
+
+        Cache::store('file')->put($cacheKey, $response->getContent(), now()->addMinutes(30));
+
+        return $response;
     }
 
     /**
      * User menyetujui itinerary: status trip berubah dari draft ke active.
      * Setelah ini, frontend mengaktifkan GPS tracking.
      */
-    public function activate(Trip $trip)
+    public function activate(Request $request, Trip $trip)
     {
         $trip->update(['status' => 'active']);
+
+        $token    = (string) $request->attributes->get('visitor_token');
+        $cacheKey = "trip_detail:{$token}:{$trip->id}";
+        $cached   = Cache::store('file')->get($cacheKey);
+
+        if (is_string($cached)) {
+            $decoded = json_decode($cached, true);
+            if (is_array($decoded) && isset($decoded['data'])) {
+                $decoded['data']['status'] = 'active';
+                $decoded['data']['updated_at'] = $trip->updated_at?->toJSON() ?? ($decoded['data']['updated_at'] ?? null);
+                $encoded = json_encode($decoded, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+
+                if ($encoded !== false) {
+                    Cache::store('file')->put($cacheKey, $encoded, now()->addMinutes(30));
+                } else {
+                    Cache::store('file')->forget($cacheKey);
+                }
+            } else {
+                Cache::store('file')->forget($cacheKey);
+            }
+        }
+
         return response()->json(['data' => $trip]);
     }
 
